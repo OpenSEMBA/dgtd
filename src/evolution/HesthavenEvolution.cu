@@ -64,8 +64,9 @@ void hesthaven_apply_bc_gpu(HesthavenGPUData& gpu,
 {
     const int jumps_size = gpu.jumps_size;
     const double* in_d = in.Read();
-    double* jumps_e = gpu.d_jumps_e.Write();
-    double* jumps_h = gpu.d_jumps_h.Write();
+    // ReadWrite: preserve interior jumps filled by compute_jumps; only BC slots are overwritten.
+    double* jumps_e = gpu.d_jumps_e.ReadWrite();
+    double* jumps_h = gpu.d_jumps_h.ReadWrite();
 
     const int n_true = gpu.n_bc_true;
     const int* jump_out = gpu.d_bc_true_jump_out.Read();
@@ -124,8 +125,9 @@ void hesthaven_scatter_tfsf_to_jumps_gpu(HesthavenGPUData& gpu,
     const double* h1 = tfsf_fields[H][Y].Read();
     const double* h2 = tfsf_fields[H][Z].Read();
 
-    double* jumps_e = gpu.d_jumps_e.Write();
-    double* jumps_h = gpu.d_jumps_h.Write();
+    // ReadWrite + atomics: RMW into shared jump slots (SF/TF may alias across threads).
+    double* jumps_e = gpu.d_jumps_e.ReadWrite();
+    double* jumps_h = gpu.d_jumps_h.ReadWrite();
 
     mfem::forall(n, [=] MFEM_DEVICE(int i) {
         const int src = src_dof[i];
@@ -139,19 +141,19 @@ void hesthaven_scatter_tfsf_to_jumps_gpu(HesthavenGPUData& gpu,
         const double hh1 = h1[src];
         const double hh2 = h2[src];
 
-        jumps_e[0 * jumps_size + jsf] -= ee0;
-        jumps_e[1 * jumps_size + jsf] -= ee1;
-        jumps_e[2 * jumps_size + jsf] -= ee2;
-        jumps_h[0 * jumps_size + jsf] -= hh0;
-        jumps_h[1 * jumps_size + jsf] -= hh1;
-        jumps_h[2 * jumps_size + jsf] -= hh2;
+        atomicAdd(jumps_e + 0 * jumps_size + jsf, -ee0);
+        atomicAdd(jumps_e + 1 * jumps_size + jsf, -ee1);
+        atomicAdd(jumps_e + 2 * jumps_size + jsf, -ee2);
+        atomicAdd(jumps_h + 0 * jumps_size + jsf, -hh0);
+        atomicAdd(jumps_h + 1 * jumps_size + jsf, -hh1);
+        atomicAdd(jumps_h + 2 * jumps_size + jsf, -hh2);
 
-        jumps_e[0 * jumps_size + jtf] += ee0;
-        jumps_e[1 * jumps_size + jtf] += ee1;
-        jumps_e[2 * jumps_size + jtf] += ee2;
-        jumps_h[0 * jumps_size + jtf] += hh0;
-        jumps_h[1 * jumps_size + jtf] += hh1;
-        jumps_h[2 * jumps_size + jtf] += hh2;
+        atomicAdd(jumps_e + 0 * jumps_size + jtf, ee0);
+        atomicAdd(jumps_e + 1 * jumps_size + jtf, ee1);
+        atomicAdd(jumps_e + 2 * jumps_size + jtf, ee2);
+        atomicAdd(jumps_h + 0 * jumps_size + jtf, hh0);
+        atomicAdd(jumps_h + 1 * jumps_size + jtf, hh1);
+        atomicAdd(jumps_h + 2 * jumps_size + jtf, hh2);
     });
 }
 
@@ -191,7 +193,8 @@ void hesthaven_mult_gpu(HesthavenGPUData& gpu,
     const int ws_stride = gpu.workspace_stride;
 
     const double* in_d = in.Read();
-    double* out_d = out.Write();
+    // out was zeroed by MultGPU; ReadWrite keeps zeros for += accumulation.
+    double* out_d = out.ReadWrite();
 
     const double* jumps_e = gpu.d_jumps_e.Read();
     const double* jumps_h = gpu.d_jumps_h.Read();
@@ -242,11 +245,14 @@ void hesthaven_mult_gpu(HesthavenGPUData& gpu,
         double* flux_ex = ws + flux_base + 3 * flux_cap;
         double* flux_ey = ws + flux_base + 4 * flux_cap;
         double* flux_ez = ws + flux_base + 5 * flux_cap;
+        // Layout after flux_base: [6*flux fluxes | flux lift_in | ndof lift_out
+        //                          | ndof tmp_y | ndof tmp_z]  → 7*flux + 3*ndof
+        // (old tmp_z used 2*flux_cap and overflowed into the next element's ws.)
         const int lift_base = flux_base + 6 * flux_cap;
         double* lift_in = ws + lift_base;
         double* lift_out = ws + lift_base + flux_cap;
         double* tmp_y = ws + lift_base + flux_cap + ndof_el;
-        double* tmp_z = ws + lift_base + 2 * flux_cap + ndof_el;
+        double* tmp_z = ws + lift_base + flux_cap + 2 * ndof_el;
         const double inv_eps = have_scale ? inv_eps_a[e] : 1.0;
         const double inv_mu = have_scale ? inv_mu_a[e] : 1.0;
         const double sig = have_scale ? sig_a[e] : 0.0;
