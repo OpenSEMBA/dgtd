@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <chrono>
 #include <cstdio>
@@ -19,12 +20,52 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifdef SEMBA_DGTD_ENABLE_OPENMP
 #include <omp.h>
 #endif
 
 namespace maxwell {
+
+namespace {
+
+// #region agent log
+/// Kill-switch for Hesthaven PML/aux apply (CPU+GPU) to A/B MultGPU tip blowups.
+bool hestSkipAuxEnabled()
+{
+	static int cached = -1;
+	if (cached < 0) {
+		const char* e = std::getenv("DGTD_HEST_SKIP_AUX");
+		cached = (e != nullptr && e[0] == '1') ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+/// MultGPU: compute jumps/BC/TFSF on host, upload, then keep GPU volume/lift.
+bool hestCpuJumpsEnabled()
+{
+	static int cached = -1;
+	if (cached < 0) {
+		const char* e = std::getenv("DGTD_HEST_CPU_JUMPS");
+		cached = (e != nullptr && e[0] == '1') ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+/// Force Mult() → MultCPU even when CUDA MultGPU is available.
+bool hestForceCpuMultEnabled()
+{
+	static int cached = -1;
+	if (cached < 0) {
+		const char* e = std::getenv("DGTD_HEST_FORCE_CPU_MULT");
+		cached = (e != nullptr && e[0] == '1') ? 1 : 0;
+	}
+	return cached == 1;
+}
+// #endregion
+
+} // namespace
 
 #ifdef SEMBA_DGTD_ENABLE_CUDA
 namespace {
@@ -543,16 +584,35 @@ void HesthavenEvolution::storeDirectionalMatrices(const DynamicMatrix& refInvMas
 	const int e = hestElem.id;
 	const FiniteElement& fe = *fes_.GetFE(e);
 	ElementTransformation& T = *fes_.GetElementTransformation(e);
-	const int dim = fes_.GetMesh()->Dimension();
+	Mesh* mesh = fes_.GetMesh();
+	const int dim = mesh->Dimension();
 	const int nd = fe.GetDof();
 	ConstantCoefficient one(1.0);
 	const double scale = getReferenceVolume(hestElem.type) / hestElem.vol;
+
+	// Match Global's curved-geometry quadrature bump: default DerivativeIntegrator
+	// order (2p-1) under-integrates adj(J) when meshOrder > 1, breaking SBP and
+	// causing slow energy growth on G2 (and higher) mappings — even for elements
+	// classified as "linear" when the solution space is P1.
+	const IntegrationRule* curvedRule = nullptr;
+	if (const auto* nodalFES = mesh->GetNodalFESpace()) {
+		const int meshOrder = nodalFES->GetMaxElementOrder();
+		if (meshOrder > 1) {
+			const int p = fes_.FEColl()->GetOrder();
+			const int adjDeg = (dim - 1) * (meshOrder - 1);
+			const int totalOrder = 2 * p - 1 + adjDeg;
+			curvedRule = &IntRules.Get(mesh->GetElementGeometry(e), totalOrder);
+		}
+	}
 
 	for (int d = X; d <= Z; d++) {
 		DenseMatrix elmat(nd);
 		elmat = 0.0;
 		if (d < dim) {
 			DerivativeIntegrator integ(one, d);
+			if (curvedRule != nullptr) {
+				integ.SetIntRule(curvedRule);
+			}
 			integ.AssembleElementMatrix(fe, T, elmat);
 		}
 		DynamicMatrix dirMat = refInvMass * toEigen(elmat) * scale;
@@ -624,29 +684,120 @@ void HesthavenEvolution::storeFaceInformation(HesthavenElement& hestElem)
 	initFscale(hestElem, numFaces * numNodesAtFace);
 
 	const double J = fes_.GetElementTransformation(e)->Weight();
+	int meshOrder = 1;
+	if (const auto* nodalFES = mesh.GetNodalFESpace()) {
+		meshOrder = nodalFES->GetMaxElementOrder();
+	}
+	const FiniteElement& fe = *fes_.GetFE(e);
+	const IntegrationRule& elemNodes = fe.GetNodes();
 
 	for (int f = 0; f < numFaces; f++) {
 		const int gf = faces[f];
+		FaceElementTransformations* fet = mesh.GetFaceElementTransformations(gf);
 		ElementTransformation* faceTrans = (dim == 2)
 			? mesh.GetEdgeTransformation(gf)
 			: mesh.GetFaceTransformation(gf);
-		const auto* ir = &IntRules.Get(
-			faceTrans->GetGeometryType(),
-			faceTrans->OrderW() + 2 * faceTrans->Order());
-		faceTrans->SetIntPoint(&ir->IntPoint(0));
 
-		Vector normal(dim);
-		CalcOrtho(faceTrans->Jacobian(), normal);
-
-		// Parent-mesh edge/face orientation is global; flip so n is outward for element e
-		// (MFEM FaceElementTransformations: normal points Elem1 → Elem2).
-		FaceElementTransformations* fet = mesh.GetFaceElementTransformations(gf);
-		if (fet != nullptr && fet->Elem1No != e) {
-			normal *= -1.0;
+		// Prefer FaceElementTransformations (G2-aware). For solution order 1 the
+		// LIFT face-node order is not reliably GetFaceVertices order, so broadcast
+		// one face-center normal/fscale to all face slots (ordering-safe). For
+		// higher solution order, evaluate per face DOF via proximity matching.
+		const bool g2Face = (meshOrder > 1 && fet != nullptr && dim >= 2);
+		const int solOrder = fe.GetOrder();
+		if (!g2Face || solOrder <= 1) {
+			Vector normal(dim);
+			double sJ = 0.0;
+			if (g2Face) {
+				const IntegrationPoint& cip =
+					Geometries.GetCenter(fet->GetGeometryType());
+				normal = getNormalAtRefPoint(*fet, cip);
+				sJ = fet->Weight();
+				if (fet->Elem1No != e) {
+					normal *= -1.0;
+				}
+			} else {
+				const auto* ir = &IntRules.Get(
+					faceTrans->GetGeometryType(),
+					faceTrans->OrderW() + 2 * faceTrans->Order());
+				faceTrans->SetIntPoint(&ir->IntPoint(0));
+				CalcOrtho(faceTrans->Jacobian(), normal);
+				if (fet != nullptr && fet->Elem1No != e) {
+					normal *= -1.0;
+				}
+				sJ = faceTrans->Weight();
+			}
+			for (int b = 0; b < numNodesAtFace; b++) {
+				hestElem.normals[X][f * numNodesAtFace + b] = normal[0] / sJ;
+				hestElem.fscale[f * numNodesAtFace + b] = sJ * 2.0 / J;
+				if (dim >= 2) {
+					hestElem.normals[Y][f * numNodesAtFace + b] = normal[1] / sJ;
+				}
+				if (dim == 3) {
+					hestElem.normals[Z][f * numNodesAtFace + b] = normal[2] / sJ;
+				}
+			}
+			continue;
 		}
 
-		const double sJ = faceTrans->Weight();
-		for (int b = 0; b < numNodesAtFace; b++) {
+		// solOrder > 1 and meshOrder > 1: per-face-DOF normals.
+		std::vector<int> faceLocalDofs;
+		faceLocalDofs.reserve(static_cast<size_t>(numNodesAtFace));
+		const Element* el = mesh.GetElement(e);
+		const int nFaceVert = el->GetNFaceVertices(f);
+		const int* faceVert = el->GetFaceVertices(f);
+		const IntegrationRule& faceIR = IntRules.Get(
+			fet->GetGeometryType(), 2 * solOrder + 2);
+		for (int i = 0; i < fe.GetDof(); ++i) {
+			const IntegrationPoint& eip = elemNodes.IntPoint(i);
+			double best = 1e30;
+			for (int fi = 0; fi < faceIR.GetNPoints(); ++fi) {
+				IntegrationPoint tip;
+				if (fet->Elem1No == e) {
+					fet->Loc1.Transform(faceIR.IntPoint(fi), tip);
+				} else {
+					fet->Loc2.Transform(faceIR.IntPoint(fi), tip);
+				}
+				const double dx = tip.x - eip.x;
+				const double dy = tip.y - eip.y;
+				const double dz = tip.z - eip.z;
+				best = std::min(best, dx * dx + dy * dy + dz * dz);
+			}
+			if (best < 1e-16) {
+				faceLocalDofs.push_back(i);
+			}
+		}
+		if (static_cast<int>(faceLocalDofs.size()) != numNodesAtFace) {
+			faceLocalDofs.clear();
+			for (int b = 0; b < numNodesAtFace; ++b) {
+				faceLocalDofs.push_back(faceVert[b % nFaceVert]);
+			}
+		}
+		for (int b = 0; b < numNodesAtFace; ++b) {
+			const IntegrationPoint& eip =
+				elemNodes.IntPoint(faceLocalDofs[static_cast<size_t>(b)]);
+			double bestDist = 1e30;
+			int bestFI = 0;
+			for (int fi = 0; fi < faceIR.GetNPoints(); ++fi) {
+				IntegrationPoint tip;
+				if (fet->Elem1No == e) {
+					fet->Loc1.Transform(faceIR.IntPoint(fi), tip);
+				} else {
+					fet->Loc2.Transform(faceIR.IntPoint(fi), tip);
+				}
+				const double dx = tip.x - eip.x;
+				const double dy = tip.y - eip.y;
+				const double dz = tip.z - eip.z;
+				const double dist = dx * dx + dy * dy + dz * dz;
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestFI = fi;
+				}
+			}
+			Vector normal = getNormalAtRefPoint(*fet, faceIR.IntPoint(bestFI));
+			if (fet->Elem1No != e) {
+				normal *= -1.0;
+			}
+			const double sJ = fet->Weight();
 			hestElem.normals[X][f * numNodesAtFace + b] = normal[0] / sJ;
 			hestElem.fscale[f * numNodesAtFace + b] = sJ * 2.0 / J;
 			if (dim >= 2) {
@@ -659,60 +810,145 @@ void HesthavenEvolution::storeFaceInformation(HesthavenElement& hestElem)
 	}
 }
 
-std::pair<Array<ElementId>,std::map<ElementId,Array<NodeId>>> initCurvedAndLinearElementsLists(const ParFiniteElementSpace& fes, const std::vector<Source::Position>& curved_pos)
+std::pair<Array<ElementId>,std::map<ElementId,Array<NodeId>>> initCurvedAndLinearElementsLists(const ParFiniteElementSpace& fes, const std::vector<Source::Position>& /*curved_pos*/)
 {
-	Mesh mesh_p1(*fes.GetMesh());
-	FiniteElementSpace fes_p1(&mesh_p1, fes.FEColl());
+	// Classify using mesh *geometry* nodes vs the affine map of the element
+	// vertices. Comparing solution-space DOFs (old) misses G2 mid-edge nodes
+	// when the DG basis is P1. Comparing SetCurvature(1) nodal DOFs is also
+	// wrong: P2 vs P1 spaces have different DOF counts/ordering.
+	Mesh& mesh = *fes.GetMesh();
+	mesh.EnsureNodes();
+	const FiniteElementSpace* nodal = mesh.GetNodalFESpace();
+	MFEM_VERIFY(nodal != nullptr, "initCurvedAndLinearElementsLists requires mesh Nodes");
 
-	mesh_p1.SetCurvature(1);
-
-	const auto& pos_cur = curved_pos;
-	const auto pos_lin = buildDoFPositions(fes_p1);
-
-	double tol{ 1e-5 };
+	const int dim = mesh.Dimension();
+	const double tol = 1e-5;
 	std::pair<Array<ElementId>, std::map<ElementId, Array<NodeId>>> res;
-	for (int e = 0; e < mesh_p1.GetNE(); e++) {
-		Array<int> elemdofs_p1, elemdofs_p2;
-		fes_p1.GetElementDofs(e, elemdofs_p1);
-		fes   .GetElementDofs(e, elemdofs_p2);
-		MFEM_ASSERT(elemdofs_p1, elemdofs_p2);
-		auto isCurved = false;
-		for (auto d= 0; d < elemdofs_p1.Size(); d++) {
-			if (std::abs(pos_lin[elemdofs_p1[d]][0] - pos_cur[elemdofs_p2[d]][0]) > tol ||
-				std::abs(pos_lin[elemdofs_p1[d]][1] - pos_cur[elemdofs_p2[d]][1]) > tol ||
-				std::abs(pos_lin[elemdofs_p1[d]][2] - pos_cur[elemdofs_p2[d]][2]) > tol) 
-			{
-				isCurved = true;
+
+	for (int e = 0; e < mesh.GetNE(); e++) {
+		ElementTransformation* T = mesh.GetElementTransformation(e);
+		const FiniteElement* nfe = nodal->GetFE(e);
+		const IntegrationRule& nodes = nfe->GetNodes();
+
+		Array<int> verts;
+		mesh.GetElementVertices(e, verts);
+		const int nv = verts.Size();
+		std::vector<Vector> vxyz(static_cast<size_t>(nv));
+		for (int i = 0; i < nv; ++i) {
+			vxyz[static_cast<size_t>(i)].SetSize(3);
+			vxyz[static_cast<size_t>(i)] = 0.0;
+			const double* vx = mesh.GetVertex(verts[i]);
+			for (int c = 0; c < dim; ++c) {
+				vxyz[static_cast<size_t>(i)](c) = vx[c];
 			}
 		}
-		if (isCurved) {
-			res.second[e] = elemdofs_p2;
+
+		bool isCurved = false;
+		for (int i = 0; i < nodes.GetNPoints(); ++i) {
+			const IntegrationPoint& ip = nodes.IntPoint(i);
+			Vector xcur(3);
+			xcur = 0.0;
+			T->Transform(ip, xcur);
+
+			// P1 Lagrange shape on the reference element (affine map of vertices).
+			Vector xlin(3);
+			xlin = 0.0;
+			if (dim == 2 && nv == 3) {
+				const double l0 = 1.0 - ip.x - ip.y;
+				const double l1 = ip.x;
+				const double l2 = ip.y;
+				for (int c = 0; c < 3; ++c) {
+					xlin(c) = l0 * vxyz[0](c) + l1 * vxyz[1](c) + l2 * vxyz[2](c);
+				}
+			} else if (dim == 3 && nv == 4) {
+				const double l0 = 1.0 - ip.x - ip.y - ip.z;
+				const double l1 = ip.x;
+				const double l2 = ip.y;
+				const double l3 = ip.z;
+				for (int c = 0; c < 3; ++c) {
+					xlin(c) = l0 * vxyz[0](c) + l1 * vxyz[1](c)
+						+ l2 * vxyz[2](c) + l3 * vxyz[3](c);
+				}
+			} else {
+				// Hex / other: treat as curved when mesh order > 1 (safe fallback).
+				isCurved = (nfe->GetOrder() > 1);
+				break;
+			}
+
+			if (xcur.DistanceTo(xlin) > tol) {
+				isCurved = true;
+				break;
+			}
 		}
-		else {
+
+		if (isCurved) {
+			Array<int> sol_dofs;
+			fes.GetElementDofs(e, sol_dofs);
+			res.second[e] = sol_dofs;
+		} else {
 			res.first.Append(e);
 		}
+	}
+
+	// On large G2 meshes the curved SpMV fallback (Global row extract) can
+	// exhaust GPU/host memory. The linear path now uses Global's mesh-order
+	// quadrature bump + per-DOF face metrics, which is the SBP fix for G2
+	// under-integration — demote all curved elems there unless the user
+	// explicitly opts into the SpMV path.
+	const char* keepCurved = std::getenv("DGTD_HEST_KEEP_CURVED");
+	const bool retainCurved = (keepCurved != nullptr && keepCurved[0] == '1');
+	if (!retainCurved && !res.second.empty()) {
+		if (Mpi::WorldRank() == 0) {
+			std::cout << "Hesthaven: demoting " << res.second.size()
+			          << " curved elements to linear path with G2 quadrature "
+			          << "(set DGTD_HEST_KEEP_CURVED=1 to keep SpMV fallback)\n"
+			          << std::flush;
+		}
+		for (const auto& kv : res.second) {
+			res.first.Append(kv.first);
+		}
+		res.second.clear();
 	}
 	return res;
 }
 
 void HesthavenEvolution::checkForTFSFInCurvedElements()
 {
-	if (model_.getTotalFieldScatteredFieldToMarker().size()) {
-		for (const auto& [k, marker] : model_.getTotalFieldScatteredFieldToMarker()) {
-			for (auto b= 0; b < fes_.GetNBE(); b++) {
-				if (marker[model_.getMesh().GetBdrAttribute(b) - 1] == 1) {
-					auto be_trans{ getFaceElementTransformation(model_.getMesh(), b) };
-					if (curvedElements_.find(be_trans->Elem1No) != curvedElements_.end()) {
-						throw std::runtime_error("TFSF defined on curved elements is not supported.");
-					}
-					if (be_trans->Elem2No != -1) {
-						if (curvedElements_.find(be_trans->Elem2No) != curvedElements_.end()) {
-							throw std::runtime_error("TFSF defined on curved elements is not supported.");
-						}
-					}
-				}
+	// Hesthaven TFSF injection is not implemented on the curved SpMV path.
+	// With nodal (mesh-order) curvature classification, G2 body/box tets near
+	// TFSF can be marked curved. Demote those to the linear path — which now
+	// uses Global's mesh-order quadrature bump — instead of aborting.
+	if (model_.getTotalFieldScatteredFieldToMarker().empty()) {
+		return;
+	}
+	std::unordered_set<ElementId> demote;
+	for (const auto& [k, marker] : model_.getTotalFieldScatteredFieldToMarker()) {
+		for (auto b = 0; b < fes_.GetNBE(); b++) {
+			if (marker[model_.getMesh().GetBdrAttribute(b) - 1] != 1) {
+				continue;
+			}
+			auto be_trans{ getFaceElementTransformation(model_.getMesh(), b) };
+			if (curvedElements_.find(be_trans->Elem1No) != curvedElements_.end()) {
+				demote.insert(be_trans->Elem1No);
+			}
+			if (be_trans->Elem2No != -1
+				&& curvedElements_.find(be_trans->Elem2No) != curvedElements_.end()) {
+				demote.insert(be_trans->Elem2No);
 			}
 		}
+	}
+	if (demote.empty()) {
+		return;
+	}
+	for (const ElementId e : demote) {
+		curvedElements_.erase(e);
+		linearElements_.Append(e);
+	}
+	if (Mpi::WorldRank() == 0) {
+		std::cout << "Hesthaven: demoted " << demote.size()
+		          << " TFSF-adjacent curved elements to linear path"
+		          << " (G2 quadrature bump still applied)\n"
+		          << std::flush;
 	}
 }
 
@@ -1413,7 +1649,7 @@ void HesthavenEvolution::computeJumps(const Vector& in, HesthavenFields& jumps) 
 void HesthavenEvolution::Mult(const Vector& in, Vector& out) const
 {
 #ifdef SEMBA_DGTD_ENABLE_CUDA
-	if (gpu_.initialized && hesthavenGpuMultViable()) {
+	if (gpu_.initialized && hesthavenGpuMultViable() && !hestForceCpuMultEnabled()) {
 		MultGPU(in, out);
 		return;
 	}
@@ -1424,7 +1660,9 @@ void HesthavenEvolution::Mult(const Vector& in, Vector& out) const
 mfem::MemoryClass HesthavenEvolution::GetMemoryClass() const
 {
 #ifdef SEMBA_DGTD_ENABLE_CUDA
-	if (gpu_.initialized && hesthavenGpuMultViable()) {
+	// Must match Mult() routing: forcing MultCPU while advertising DEVICE leaves
+	// RK with a stale device `out` after host MultCPU (tip blow / zero evolution).
+	if (gpu_.initialized && hesthavenGpuMultViable() && !hestForceCpuMultEnabled()) {
 		return mfem::MemoryClass::DEVICE;
 	}
 #endif
@@ -1713,7 +1951,9 @@ void HesthavenEvolution::MultCPU(const Vector& in, Vector& out) const
 	timerPromoted.Stop();
 	timerAux.Start();
 #endif
-	auxiliary_.apply(in, out);
+	if (!hestSkipAuxEnabled()) {
+		auxiliary_.apply(in, out);
+	}
 #ifdef SHOW_TIMER_INFORMATION
 	timerAux.Stop();
 	timerSgbc.Start();
@@ -2244,8 +2484,9 @@ void HesthavenEvolution::MultGPU(const Vector& in, Vector& out) const
 #ifdef SHOW_TIMER_INFORMATION
 	timerExchange.Start();
 #endif
-	exchangeFieldData(in, true);
-	if (fes_.num_face_nbr_dofs > 0) {
+	const bool cpu_jumps = hestCpuJumpsEnabled();
+	exchangeFieldData(in, /*for_gpu_mult=*/!cpu_jumps);
+	if (!cpu_jumps && fes_.num_face_nbr_dofs > 0) {
 		sync_cuda_face_nbr_halos(eOld_, hOld_);
 	}
 #ifdef SHOW_TIMER_INFORMATION
@@ -2253,27 +2494,15 @@ void HesthavenEvolution::MultGPU(const Vector& in, Vector& out) const
 	timerJumps.Start();
 #endif
 
-	const_cast<mfem::Vector&>(in).Read();
-	hesthaven_compute_jumps_gpu(gpu_, in, eOld_, hOld_, ndofs);
-	hesthaven_apply_bc_gpu(gpu_, in, ndofs);
-	if (gpu_.has_tfsf && has_tfsf_gpu_) {
-		// Hesthaven injects the plain incident field (CPU evaluateTFSF uses ±1);
-		// the ±0.5 tfsf_sign_ mask is GlobalEvolution's convention, not ours.
-		srcmngr_.evalTimeVarFieldDirect(GetTime(), /*apply_tfsf_sign=*/false);
-		hesthaven_scatter_tfsf_to_jumps_gpu(
-			gpu_, srcmngr_.getCachedTFSFFields(), gpu_.jumps_size);
-	} else if (!connectivity_->boundary.TFSF.mapBSF.empty()) {
-		// Fallback: host TFSF when direct GPU eval is unavailable.
-		(void)in.HostRead();
-		auto jumps{ HesthavenFields(gpu_.jumps_size) };
-		const double* je = gpu_.d_jumps_e.HostRead();
-		const double* jh = gpu_.d_jumps_h.HostRead();
-		const int js = gpu_.jumps_size;
-		for (int d = X; d <= Z; ++d) {
-			std::memcpy(jumps.e_[d].data(), je + d * js, static_cast<size_t>(js) * sizeof(double));
-			std::memcpy(jumps.h_[d].data(), jh + d * js, static_cast<size_t>(js) * sizeof(double));
-		}
+
+	if (cpu_jumps) {
+		// Host jumps/BC/TFSF (proven MultCPU path), then upload for GPU volume.
+		auto& jumps = *mult_jumps_;
+		computeJumps(in, jumps);
+		const FieldsInputMaps fieldsIn(in, fes_);
+		applyBoundaryConditionsToNodes(connectivity_->boundary, fieldsIn, jumps);
 		evaluateTFSF(jumps);
+		const int js = gpu_.jumps_size;
 		double* jumps_e_host = gpu_.d_jumps_e.HostWrite();
 		double* jumps_h_host = gpu_.d_jumps_h.HostWrite();
 		for (int d = X; d <= Z; ++d) {
@@ -2284,6 +2513,40 @@ void HesthavenEvolution::MultGPU(const Vector& in, Vector& out) const
 		}
 		(void)gpu_.d_jumps_e.Read();
 		(void)gpu_.d_jumps_h.Read();
+		(void)in.Read();
+	} else {
+		const_cast<mfem::Vector&>(in).Read();
+		hesthaven_compute_jumps_gpu(gpu_, in, eOld_, hOld_, ndofs);
+		hesthaven_apply_bc_gpu(gpu_, in, ndofs);
+		if (gpu_.has_tfsf && has_tfsf_gpu_) {
+			// Hesthaven injects the plain incident field (CPU evaluateTFSF uses ±1);
+			// the ±0.5 tfsf_sign_ mask is GlobalEvolution's convention, not ours.
+			srcmngr_.evalTimeVarFieldDirect(GetTime(), /*apply_tfsf_sign=*/false);
+			hesthaven_scatter_tfsf_to_jumps_gpu(
+				gpu_, srcmngr_.getCachedTFSFFields(), gpu_.jumps_size);
+		} else if (!connectivity_->boundary.TFSF.mapBSF.empty()) {
+			// Fallback: host TFSF when direct GPU eval is unavailable.
+			(void)in.HostRead();
+			auto jumps{ HesthavenFields(gpu_.jumps_size) };
+			const double* je = gpu_.d_jumps_e.HostRead();
+			const double* jh = gpu_.d_jumps_h.HostRead();
+			const int js = gpu_.jumps_size;
+			for (int d = X; d <= Z; ++d) {
+				std::memcpy(jumps.e_[d].data(), je + d * js, static_cast<size_t>(js) * sizeof(double));
+				std::memcpy(jumps.h_[d].data(), jh + d * js, static_cast<size_t>(js) * sizeof(double));
+			}
+			evaluateTFSF(jumps);
+			double* jumps_e_host = gpu_.d_jumps_e.HostWrite();
+			double* jumps_h_host = gpu_.d_jumps_h.HostWrite();
+			for (int d = X; d <= Z; ++d) {
+				std::memcpy(jumps_e_host + d * js, jumps.e_[d].data(),
+				            static_cast<size_t>(js) * sizeof(double));
+				std::memcpy(jumps_h_host + d * js, jumps.h_[d].data(),
+				            static_cast<size_t>(js) * sizeof(double));
+			}
+			(void)gpu_.d_jumps_e.Read();
+			(void)gpu_.d_jumps_h.Read();
+		}
 	}
 
 #ifdef SHOW_TIMER_INFORMATION
@@ -2306,7 +2569,7 @@ void HesthavenEvolution::MultGPU(const Vector& in, Vector& out) const
 	timerAux.Start();
 #endif
 
-	if (auxiliary_.hasAux()) {
+	if (auxiliary_.hasAux() && !hestSkipAuxEnabled()) {
 		hesthaven_apply_aux_gpu(gpu_, in, out, ndofs);
 	}
 #ifdef SHOW_TIMER_INFORMATION
@@ -2320,17 +2583,6 @@ void HesthavenEvolution::MultGPU(const Vector& in, Vector& out) const
 	}
 #ifdef SHOW_TIMER_INFORMATION
 	timerSgbc.Stop();
-#endif
-
-#ifdef SHOW_TIMER_INFORMATION
-	{
-		const double* out_data = out.HostRead();
-		for (int i = 0; i < out.Size(); ++i) {
-			const double a = std::abs(out_data[i]);
-			out_abs_sum += a;
-			out_max = std::max(out_max, a);
-		}
-	}
 #endif
 
 #ifdef SHOW_TIMER_INFORMATION
@@ -2363,6 +2615,20 @@ void HesthavenEvolution::MultGPU(const Vector& in, Vector& out) const
 		MPI_Allreduce(&local_want, &global_want, 1, MPI_INT, MPI_MAX,
 		              fes_.GetParMesh()->GetComm());
 		want_print = (global_want != 0);
+	}
+
+	// HostRead only when printing; always restore device residency afterward.
+	if (want_print) {
+		MFEM_STREAM_SYNC;
+		const double* out_data = out.HostRead();
+		out_abs_sum = 0.0;
+		out_max = 0.0;
+		for (int i = 0; i < out.Size(); ++i) {
+			const double a = std::abs(out_data[i]);
+			out_abs_sum += a;
+			out_max = std::max(out_max, a);
+		}
+		(void)out.Read();
 	}
 
 	if (want_print)
